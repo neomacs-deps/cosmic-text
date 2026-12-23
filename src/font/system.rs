@@ -8,14 +8,13 @@ use core::fmt;
 use core::ops::{Deref, DerefMut};
 use fontdb::{FaceInfo, Query, Style};
 use skrifa::raw::{ReadError, TableProvider as _};
-use skrifa::MetadataProvider;
-use skrifa::Tag;
 
 // re-export fontdb and harfrust
 pub use fontdb;
 pub use harfrust;
 
 use super::fallback::{Fallback, Fallbacks, MonospaceFallbackInfo, PlatformFallback};
+use super::weight_axis::{WeightAxis, WeightAxisLookup};
 
 // The fields are used in the derived Ord implementation for sorting fallback candidates.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -57,26 +56,6 @@ impl FontMatchKey {
             id,
         }
     }
-}
-
-#[inline]
-fn compute_font_weight_diff(
-    requested_weight: u16,
-    face_weight: u16,
-    variable_weight_axis_range: Option<(u16, u16)>,
-) -> u16 {
-    if let Some((min_weight, max_weight)) = variable_weight_axis_range {
-        if requested_weight < min_weight {
-            return min_weight - requested_weight;
-        }
-        if requested_weight > max_weight {
-            return requested_weight - max_weight;
-        }
-        // Requested weight can be represented by this variable font face.
-        return 0;
-    }
-
-    requested_weight.abs_diff(face_weight)
 }
 
 struct FontCachedCodepointSupportInfo {
@@ -160,9 +139,11 @@ pub struct FontSystem {
     /// Cache for font codepoint support info
     font_codepoint_support_info_cache: HashMap<fontdb::ID, FontCachedCodepointSupportInfo>,
 
-    /// Cache for variable font weight axis ranges (`wght`) per face id.
-    /// `None` means this face has no weight axis.
-    font_weight_axis_range_cache: HashMap<fontdb::ID, Option<(u16, u16)>>,
+    /// Weight axes (`wght`) read from faces' font data, per face id.
+    font_weight_axis_cache: HashMap<fontdb::ID, WeightAxis>,
+
+    /// Weight axes the owner already knows; consulted before font data.
+    weight_axis_lookup: Option<Arc<dyn WeightAxisLookup>>,
 
     /// Cache for font matches.
     font_matches_cache: HashMap<FontMatchAttrs, Arc<Vec<FontMatchKey>>>,
@@ -277,7 +258,8 @@ impl FontSystem {
             font_cache: HashMap::default(),
             font_matches_cache: HashMap::default(),
             font_codepoint_support_info_cache: HashMap::default(),
-            font_weight_axis_range_cache: HashMap::default(),
+            font_weight_axis_cache: HashMap::default(),
+            weight_axis_lookup: None,
             monospace_fallbacks_buffer: BTreeSet::default(),
             #[cfg(feature = "shape-run-cache")]
             shape_run_cache: crate::ShapeRunCache::default(),
@@ -305,8 +287,16 @@ impl FontSystem {
     /// Get a mutable reference to the database.
     pub fn db_mut(&mut self) -> &mut fontdb::Database {
         self.font_matches_cache.clear();
-        self.font_weight_axis_range_cache.clear();
+        self.font_weight_axis_cache.clear();
         &mut self.db
+    }
+
+    /// Answer weight axes from `lookup` before reading faces' font data.
+    ///
+    /// `lookup` must describe this font system's database: the same face ids
+    /// with the same font data. A face it does not know is read as before.
+    pub fn set_weight_axis_lookup(&mut self, lookup: Arc<dyn WeightAxisLookup>) {
+        self.weight_axis_lookup = Some(lookup);
     }
 
     /// Insert one face without changing any existing face or family alias.
@@ -401,13 +391,9 @@ impl FontSystem {
         let mut font_match_keys = Vec::with_capacity(face_ids.len());
 
         for id in face_ids {
-            let variable_weight_axis_range = self.face_weight_axis_range(id);
+            let weight_axis = self.face_weight_axis(id);
             if let Some(face) = self.db.face(id) {
-                let font_weight_diff = compute_font_weight_diff(
-                    attrs.weight.0,
-                    face.weight.0,
-                    variable_weight_axis_range,
-                );
+                let font_weight_diff = weight_axis.weight_diff(attrs.weight.0, face.weight.0);
                 font_match_keys.push(FontMatchKey::new(attrs, face, font_weight_diff));
             }
         }
@@ -434,14 +420,10 @@ impl FontSystem {
                 let match_key = font_match_keys.remove(i);
                 font_match_keys.insert(0, match_key);
             } else {
-                let variable_weight_axis_range = self.face_weight_axis_range(id);
+                let weight_axis = self.face_weight_axis(id);
                 if let Some(face) = self.db.face(id) {
                     // else insert in front
-                    let font_weight_diff = compute_font_weight_diff(
-                        attrs.weight.0,
-                        face.weight.0,
-                        variable_weight_axis_range,
-                    );
+                    let font_weight_diff = weight_axis.weight_diff(attrs.weight.0, face.weight.0);
                     let match_key = FontMatchKey::new(attrs, face, font_weight_diff);
                     font_match_keys.insert(0, match_key);
                 } else {
@@ -462,24 +444,25 @@ impl FontSystem {
         result
     }
 
-    fn face_weight_axis_range(&mut self, id: fontdb::ID) -> Option<(u16, u16)> {
-        if let Some(cached) = self.font_weight_axis_range_cache.get(&id) {
+    fn face_weight_axis(&mut self, id: fontdb::ID) -> WeightAxis {
+        if let Some(cached) = self.font_weight_axis_cache.get(&id) {
             return *cached;
         }
+        if let Some(known) = self
+            .weight_axis_lookup
+            .as_ref()
+            .and_then(|lookup| lookup.weight_axis(id))
+        {
+            return known;
+        }
 
-        let range = self
+        let axis = self
             .db
-            .with_face_data(id, |font_data, face_index| {
-                let font = skrifa::FontRef::from_index(font_data, face_index).ok()?;
-                let axis = font.axes().get_by_tag(Tag::new(b"wght"))?;
-                let min = axis.min_value().round().clamp(1.0, 1000.0) as u16;
-                let max = axis.max_value().round().clamp(1.0, 1000.0) as u16;
-                Some((min.min(max), min.max(max)))
-            })
-            .flatten();
+            .with_face_data(id, WeightAxis::of_face_data)
+            .unwrap_or(WeightAxis::Fixed);
 
-        self.font_weight_axis_range_cache.insert(id, range);
-        range
+        self.font_weight_axis_cache.insert(id, axis);
+        axis
     }
 
     #[cfg(feature = "std")]
@@ -544,26 +527,5 @@ impl<T> DerefMut for BorrowedWithFontSystem<'_, T> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::compute_font_weight_diff;
-
-    #[test]
-    fn static_font_weight_diff_uses_face_weight() {
-        assert_eq!(compute_font_weight_diff(700, 400, None), 300);
-    }
-
-    #[test]
-    fn variable_font_weight_in_range_is_exact_match() {
-        assert_eq!(compute_font_weight_diff(700, 400, Some((100, 900))), 0);
-    }
-
-    #[test]
-    fn variable_font_weight_below_range_uses_lower_bound_diff() {
-        assert_eq!(compute_font_weight_diff(100, 400, Some((200, 900))), 100);
-    }
-
-    #[test]
-    fn variable_font_weight_above_range_uses_upper_bound_diff() {
-        assert_eq!(compute_font_weight_diff(950, 400, Some((200, 900))), 50);
-    }
-}
+#[path = "system_test.rs"]
+mod tests;

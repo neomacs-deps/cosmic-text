@@ -24,6 +24,9 @@ pub use fallback::{Fallback, PlatformFallback};
 pub use self::system::*;
 mod system;
 
+pub use self::weight_axis::{WeightAxis, WeightAxisLookup};
+mod weight_axis;
+
 struct OwnedFaceData {
     data: Arc<dyn AsRef<[u8]> + Send + Sync>,
     shaper_data: harfrust::ShaperData,
